@@ -9,6 +9,7 @@
 | `postgres-backup.yaml` | R2 백업 CronJob |
 | `postgres-restore-check.yaml` | 최신 백업의 복원 검증 Job |
 | `app.yaml` | 백엔드 앱, Service, Ingress |
+| `deployer-rbac.yaml` | CI 배포용 ServiceAccount와 권한 |
 
 cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구성이므로 별도의 `cloudflared` 네임스페이스에서 관리하고 이 저장소에 포함하지 않는다.
 
@@ -22,28 +23,94 @@ cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구�
 | `buyeoon-app` | JWT, 카카오, Apple, TourAPI, 관리자 키 | `scripts/k3s/sync-runtime-secrets.sh` |
 | `buyeoon-fcm` | `service-account.json` | `scripts/k3s/sync-runtime-secrets.sh` |
 | `buyeoon-s3` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | 직접 생성 |
+| `app-deployer-token` | `ca.crt`, `token` | `deployer-rbac.yaml`을 적용하면 k3s가 생성 |
 | `backup-r2` | `RCLONE_CONFIG_R2_ENDPOINT`, `RCLONE_CONFIG_R2_ACCESS_KEY_ID`, `RCLONE_CONFIG_R2_SECRET_ACCESS_KEY` | 직접 생성 |
 
 Secret을 변경한 뒤에는 앱을 다시 시작해야 한다.
 
 ## 앱 배포
 
-`main`에 병합해도 자동으로 배포되지 않는다. 저장소 루트에서 배포할 커밋을 기준으로 실행한다.
+`main`에 병합하면 `.github/workflows/deploy-production.yml`이 테스트, 이미지 빌드, 배포를 순서대로 수행한다. 결정의 배경은 [ADR-018](../docs/adr/adr-018-k3s-automatic-deployment.md)이다.
+
+- 자동으로 적용하는 파일은 `app.yaml`뿐이다. 나머지 manifest는 homeserver에서 직접 적용한다.
+- `app.yaml`의 이미지는 비어 있으며 배포할 때 `scripts/k3s/deploy.sh`가 지정한다. 파일을 직접 적용하면 Deployment 변경이 거부된다.
+- `app.yaml`에 새 리소스를 추가하면 `deployer-rbac.yaml`의 권한도 확장하여 먼저 적용해야 한다.
+
+### 배포에 실패했을 때
+
+- 새 마이그레이션이 없으면 이전 버전으로 자동 롤백한다. 롤백에 성공해도 워크플로는 실패로 표시된다.
+- 새 마이그레이션이 있으면 롤백하지 않는다. 이전 앱이 변경된 스키마와 호환되는지 확인한 뒤 직접 조치한다.
+- Actions 로그가 공개되므로 앱 로그는 출력하지 않는다. homeserver에서 확인한다.
 
 ```bash
-tag=$(git rev-parse --short=7 HEAD)
-git archive "$tag" | ssh homeserver "docker build --provenance=false -t buyeoon/app:$tag -"
-ssh -t homeserver "docker save buyeoon/app:$tag | sudo k3s ctr images import -"
+ssh -t homeserver 'sudo k3s kubectl -n buyeoon logs deployment/app --tail=200'
 ```
 
-`app.yaml`의 이미지 태그를 변경하고 homeserver에 복사한 뒤 적용한다.
+직접 롤백할 때 실행한다. Flyway 마이그레이션은 되돌리지 않는다.
 
 ```bash
-scp k8s/app.yaml homeserver:buyeoon-k8s/
-ssh -t homeserver 'sudo sh -c "k3s kubectl apply -f buyeoon-k8s/app.yaml && k3s kubectl -n buyeoon rollout status deployment/app --timeout=3m"'
+ssh -t homeserver 'sudo k3s kubectl -n buyeoon rollout undo deployment/app'
 ```
 
-문제가 있으면 이미지 태그를 이전 값으로 되돌려 다시 적용한다. Flyway 마이그레이션은 되돌리지 않는다.
+### 최초 설정
+
+순서를 지켜야 한다. Tunnel 경로를 Access보다 먼저 추가하면 k3s API가 인터넷에 노출된다.
+
+1. CI용 계정과 권한을 생성한다.
+
+   ```bash
+   scp k8s/deployer-rbac.yaml homeserver:buyeoon-k8s/
+   ```
+
+   ```bash
+   ssh -t homeserver 'sudo k3s kubectl apply -f buyeoon-k8s/deployer-rbac.yaml'
+   ```
+
+2. Cloudflare Zero Trust에서 CI 전용 서비스 토큰을 생성하고 만료일을 기록한다.
+3. k3s API용 호스트 이름으로 Self-hosted Access 애플리케이션을 생성한다. 정책은 동작을 `Service Auth`로 지정하고 2번의 서비스 토큰만 허용한다.
+4. 기존 Tunnel에 같은 호스트 이름의 경로를 추가한다. 유형은 `TCP`, 주소는 `kubernetes.default.svc.cluster.local:443`이다.
+5. GitHub `production` 환경에 Secret을 등록한다. `PUBLIC_HEALTH_URL`은 이미 등록된 변수를 사용한다.
+
+   | Secret | 값 |
+   | --- | --- |
+   | `K3S_API_HOSTNAME` | 3번의 호스트 이름 |
+   | `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | 2번의 서비스 토큰 |
+   | `K3S_CA_CERT`, `K3S_DEPLOY_TOKEN` | 아래 명령으로 등록 |
+
+   토큰을 화면에 출력하지 않도록 homeserver의 메모리 파일 시스템을 거쳐 등록한다.
+
+   ```bash
+   ssh -t homeserver 'umask 077; for key in ca.crt token; do sudo k3s kubectl -n buyeoon get secret app-deployer-token -o go-template="{{index .data \"$key\" | base64decode}}" >/dev/shm/deployer-$key; done'
+   ```
+
+   ```bash
+   ssh homeserver 'cat /dev/shm/deployer-ca.crt' | gh secret set K3S_CA_CERT --env production
+   ```
+
+   ```bash
+   ssh homeserver 'cat /dev/shm/deployer-token' | gh secret set K3S_DEPLOY_TOKEN --env production
+   ```
+
+   ```bash
+   ssh homeserver 'rm /dev/shm/deployer-ca.crt /dev/shm/deployer-token'
+   ```
+
+6. 워크플로가 `main`에 병합되었는지 확인한 뒤 활성화하고 실행한다. 병합하기 전에 활성화하면 이전의 EC2 배포가 실행될 수 있다.
+
+   ```bash
+   gh workflow enable deploy-production.yml
+   ```
+
+   ```bash
+   gh workflow run deploy-production.yml --ref main
+   ```
+
+7. 첫 실행은 GHCR 패키지가 비공개이므로 이미지 확인 단계에서 실패하며 운영 중인 앱은 변경되지 않는다. 패키지 설정에서 공개로 전환한 뒤 실패한 작업을 다시 실행한다.
+
+### 토큰 교체
+
+- Access 서비스 토큰: 만료 전에 새로 발급하여 Access 정책과 GitHub Secret을 함께 변경한다.
+- ServiceAccount 토큰: `app-deployer-token` Secret을 삭제하면 즉시 폐기된다. `deployer-rbac.yaml`을 다시 적용한 뒤 5번의 명령으로 등록한다.
 
 ## 백업 복원 검증
 

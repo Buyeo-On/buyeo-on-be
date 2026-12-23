@@ -98,10 +98,11 @@ iOS Flutter
 ## 배포와 인프라 관리
 - 운영은 homeserver(control plane, x86_64)와 pi(worker, ARM64)로 구성한 k3s에서 실행한다. 앱과 PostgreSQL은 homeserver에 배치한다.
 - 영구 데이터는 homeserver의 PostgreSQL 볼륨, S3와 R2 백업에 저장한다.
-- 커밋 해시 태그의 이미지를 homeserver에서 빌드하여 k3s에 등록하고 `k8s/`의 manifest를 수동으로 적용한다. 절차는 [k3s 운영](../k8s/README.md)을 따른다.
-- 앱은 Recreate 방식으로 교체하고 시작 과정에서 Flyway를 적용한다. 자동 롤백은 제공하지 않는다.
+- GitHub Actions가 `main`의 커밋을 테스트하고 커밋 SHA 태그의 amd64 이미지를 GHCR에 저장한 뒤, Cloudflare Access와 Tunnel을 거쳐 k3s API에 `k8s/app.yaml`을 적용한다. 나머지 manifest는 수동으로 적용한다. 절차는 [k3s 운영](../k8s/README.md)을 따른다.
+- 배포에는 `buyeoon` 네임스페이스의 앱만 변경할 수 있는 CI 전용 ServiceAccount를 사용한다.
+- 앱은 Recreate 방식으로 교체하고 시작 과정에서 Flyway를 적용한다. 배포에 실패하면 새 마이그레이션이 없을 때만 이전 버전으로 자동 롤백한다.
 - 비밀값의 원본은 Parameter Store에 두고 `scripts/k3s/sync-runtime-secrets.sh`로 k3s Secret에 동기화한다.
-- AWS 배포 워크플로는 비활성화했다. EC2와 RDS는 전환 안정화 기간에만 복구용으로 유지하며 앱 컨테이너는 중지한다.
+- AWS 배포 워크플로는 k3s 배포 워크플로로 대체했다. EC2와 RDS는 전환 안정화 기간에만 복구용으로 유지하며 앱 컨테이너는 중지한다.
 - AWS 인프라는 전용 IAM User로 접근한 운영 담당자가 [AWS Console 구성 Runbook](./aws-console-provisioning.md)에 따라 Console에서 생성·변경하고 리소스 목록과 변경 이력을 문서에 남긴다. IAM User는 MFA와 Console 비밀번호만 사용하고 Access Key를 만들지 않는다.
 - 로컬 개발은 개발용 Supabase와 Git에서 제외한 `.env`를, CI는 임시 PostgreSQL/PostGIS를 사용한다.
 ## CI 품질 게이트
@@ -122,7 +123,6 @@ iOS Flutter
 - 관광공사 데이터 자동 재시딩 주기(현재는 관리자가 수동 호출)
 - 예시 시드를 대체할 정식 운영 미션 콘텐츠 관리·갱신 절차
 - iOS 서명·TestFlight·App Store 배포 자동화
-- k3s 자동 배포와 자동 롤백
 - 외부 가용성 감시와 백업 실패 알림
 - 로그 장기 보관
 - EC2·RDS 삭제 시점

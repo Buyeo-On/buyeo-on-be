@@ -19,3 +19,4 @@
 - [ADR-015: TourAPI 대표이미지의 출처와 이용허락 유형을 보존한다](./adr-015-tourapi-image-attribution.md)
 - [ADR-016: 이월 포인트는 만료 시각을 두지 않는다](./adr-016-indefinite-carry-over-points.md)
 - [ADR-017: 운영 환경은 홈 k3s에서 실행한다](./adr-017-home-k3s-operation.md)
+- [ADR-018: k3s 배포는 GitHub Actions에서 Cloudflare Access를 거쳐 수행한다](./adr-018-k3s-automatic-deployment.md)

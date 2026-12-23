@@ -1,6 +1,6 @@
 # AWS Console 구성 Runbook
 
-> 2026-12-24부터 운영 앱과 DB는 [홈 k3s](./adr/adr-017-home-k3s-operation.md)에서 실행한다. EC2·RDS·ECR 절차는 전환 안정화 기간의 복구와 삭제에만 사용한다. S3와 Parameter Store는 계속 운영에 사용한다.
+> 2026-12-24부터 운영 앱과 DB는 [홈 k3s](./adr/adr-017-home-k3s-operation.md)에서 실행한다. EC2·RDS·ECR 절차는 전환 안정화 기간의 복구와 삭제에만 사용한다. S3와 Parameter Store는 계속 운영에 사용한다. `deploy-production.yml`은 k3s 배포용으로 대체했으므로([ADR-018](./adr/adr-018-k3s-automatic-deployment.md)) 이 문서의 Workflow 설명은 더 이상 적용되지 않는다.
 
 ## 목적과 운영 원칙
 
