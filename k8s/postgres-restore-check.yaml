@@ -1,0 +1,103 @@
+# R2의 최신 백업을 임시 PostgreSQL에 복원하고, 테이블별 행 수를 실행 중인 DB와 비교한다.
+# 실행 중인 DB는 조회만 하며, 복원한 데이터는 Pod가 삭제될 때 함께 삭제된다.
+# 백업 이후에 변경된 데이터가 있으면 행 수가 다를 수 있다.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-restore-check
+  namespace: buyeoon
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64 # postgis 이미지가 ARM64를 지원하지 않는다
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999 # postgis 이미지의 postgres 사용자
+        runAsGroup: 999
+        fsGroup: 999
+      initContainers:
+        - name: download
+          image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+          command: ["sh", "-euc"]
+          args:
+            - |
+              latest=$(rclone lsf r2:buyeoon-backup/daily/ --include '*.dump' | sort | tail -n 1)
+              test -n "$latest"
+              echo "백업 파일: $latest"
+              rclone copyto "r2:buyeoon-backup/daily/$latest" /work/backup.dump
+          envFrom:
+            - secretRef:
+                name: backup-r2
+          env:
+            - name: RCLONE_CONFIG_R2_TYPE
+              value: s3
+            - name: RCLONE_CONFIG_R2_PROVIDER
+              value: Cloudflare
+            - name: RCLONE_CONFIG_R2_REGION
+              value: auto
+            - name: RCLONE_CONFIG_R2_NO_CHECK_BUCKET
+              value: "true"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      containers:
+        - name: restore
+          image: postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4
+          command: ["bash", "-euc"]
+          args:
+            - |
+              initdb -D /work/pgdata -U postgres --auth=trust >/dev/null
+              pg_ctl -D /work/pgdata -o "-c listen_addresses='' -k /work" -l /work/postgres.log -w start >/dev/null
+              createuser -h /work -U postgres buyeoon_app
+              createdb -h /work -U postgres -O buyeoon_app buyeoon
+              pg_restore -h /work -U postgres --exit-on-error -d buyeoon /work/backup.dump
+              echo "복원 완료"
+              cat >/work/count.sql <<'SQL'
+              SELECT table_name || '=' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM public.%I', table_name), false, true, '')))[1]
+              FROM information_schema.tables
+              WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+              ORDER BY table_name;
+              SQL
+              psql -h /work -U postgres -d buyeoon -v ON_ERROR_STOP=1 -Atqf /work/count.sql >/work/restored
+              psql -h postgres -U buyeoon_app -d buyeoon -v ON_ERROR_STOP=1 -Atqf /work/count.sql >/work/live
+              test -s /work/restored
+              diff /work/live /work/restored
+              echo "일치: 테이블 $(wc -l </work/restored)개의 행 수가 실행 중인 DB와 같습니다."
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: app-password
+          resources:
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            # postgres.yaml과 같은 이유로 설정한다. PostgreSQL은 프로세스 사이에 시그널을 사용한다.
+            appArmorProfile:
+              type: Unconfined
+          volumeMounts:
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: tmp
+          emptyDir: {}

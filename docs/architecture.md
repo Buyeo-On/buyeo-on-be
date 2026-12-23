@@ -4,12 +4,12 @@
 - **출시 대상:** iOS 단일 플랫폼
 - **클라이언트:** 향후 멀티플랫폼 확장을 고려해 Flutter 유지
 - **백엔드:** Spring Boot 모듈러 모놀리스
-- **운영 수준:** 단일 EC2 장애와 배포 중 일시 중단을 허용하는 MVP
-- **AWS 리전·계정:** 서울 `ap-northeast-2`, 단일 계정
+- **운영 수준:** 단일 서버 장애와 배포 중 일시 중단을 허용하는 MVP
+- **운영 환경:** 홈 k3s 클러스터. 이미지 저장소와 비밀값 원본은 AWS 서울 `ap-northeast-2` 단일 계정
 ## 전체 요청 흐름
 ```text
 iOS Flutter
-├─ Cloudflare HTTPS → Nginx → Spring Boot → RDS PostgreSQL/PostGIS
+├─ Cloudflare HTTPS → Cloudflare Tunnel → Traefik → Spring Boot → PostgreSQL/PostGIS
 ├─ Kakao Map SDK
 ├─ FCM
 ├─ S3 Presigned PUT
@@ -26,13 +26,11 @@ iOS Flutter
 - Flutter CI는 현재 `flutter analyze`, `flutter test`만 수행한다.
 - iOS 서명, TestFlight, App Store 자동화는 **TBD**다.
 ## 외부 트래픽과 네트워크
-- Cloudflare 프록시와 `Full (strict)` TLS를 사용한다.
-- Nginx에는 Cloudflare Origin Certificate를 적용한다.
-- EC2 보안 그룹은 Cloudflare IP 대역의 443만 허용하고 서버 관리는 SSH 대신 SSM을 사용한다.
-- Nginx가 `request_id`를 만들고 Spring MDC에 전달하며 `CF-Ray`도 함께 기록한다.
-- RDS는 Private Subnet에 배치하고 Public Access를 비활성화한다.
-- RDS 인바운드는 EC2 Security Group에서 오는 PostgreSQL 연결만 허용한다.
-- Nginx는 IP 기준, Spring은 회원·도메인 기준으로 요청 속도를 제한하고 초과 시 `429`를 반환한다.
+- Cloudflare가 TLS를 종료하고 Cloudflare Tunnel로 클러스터에 요청을 전달한다. 클러스터의 cloudflared가 외부로 연결하므로 인바운드 포트를 열지 않는다.
+- Traefik이 Ingress의 호스트 이름에 따라 Spring Service로 요청을 전달한다.
+- Spring이 `request_id`를 만들어 MDC와 응답 헤더에 기록한다.
+- PostgreSQL은 헤드리스 Service로 클러스터 내부에서만 접근한다.
+- Spring은 회원·도메인 기준으로 요청 속도를 제한하고 초과 시 `429`를 반환한다. IP 기준 제한은 구성하지 않았다.
 - 단일 인스턴스 단계에서는 Redis 기반 분산 Rate Limiter를 사용하지 않는다.
 ## 백엔드
 - 언어: Java 21
@@ -72,42 +70,40 @@ iOS Flutter
 - JWT 키와 OAuth 시크릿은 Parameter Store `SecureString`에서 읽는다.
 - Apple 로그인은 필요한 Apple 자격증명이 준비될 때만 활성화한다. 비활성화된 제공자로 로그인하면 소셜 인증 실패로 처리하고 다른 제공자와 애플리케이션 기동에는 영향을 주지 않는다.
 ## 데이터베이스
-- AWS RDS PostgreSQL과 PostGIS를 사용한다.
+- k3s의 단일 복제본 StatefulSet에서 PostgreSQL 18과 PostGIS를 실행하고 노드의 로컬 디스크에 저장한다.
 - 장소는 `geography(Point, 4326)`와 GiST 인덱스로 저장한다.
 - 운영 JPA는 `ddl-auto=validate`를 사용한다.
 - 데이터 접근은 Spring Data JPA를 기본으로 사용한다. 조회는 JPQL + constructor projection을 기본으로 하고, JPQL로 표현할 수 없는 SQL(집계·PostgreSQL 전용 문법)에만 네이티브 쿼리를 허용한다.
 - Spring Boot가 시작될 때 런타임 DB Role로 Flyway 마이그레이션을 실행하며 실패하면 애플리케이션 시작도 실패한다.
-- MVP에서는 Flyway DDL과 애플리케이션 DML에 하나의 PostgreSQL Role을 사용한다. RDS 관리자 계정은 최초 bootstrap에만 사용하고 애플리케이션에 제공하지 않는다.
+- MVP에서는 Flyway DDL과 애플리케이션 DML에 하나의 PostgreSQL Role을 사용한다. PostgreSQL 관리자 계정은 최초 bootstrap에만 사용하고 애플리케이션에 제공하지 않는다.
 - 운영 PostGIS 확장은 최초 애플리케이션 배포 전에 인프라 bootstrap 단계에서 설치한다.
 - 호환 가능한 단계적 마이그레이션을 사용하고 운영에서 자동 down migration을 하지 않는다.
 - `V5__replace_public_image_urls_with_keys.sql`은 최초 production 배포 전에 한 번만 적용하는 비호환 migration이다. V5를 적용한 앱을 최초 운영 기준 SHA로 삼으며 그 이전 앱으로의 rollback은 지원하지 않는다.
 - MVP의 장소·미션 예시 카탈로그는 버전 관리되는 Flyway 시드로 로컬·CI·운영에 동일하게 적용한다. 별도의 정식 운영 콘텐츠 관리·갱신 절차를 마련하기 전까지 임시 데이터로 사용한다.
 - 애플리케이션은 `Instant`, DB는 `timestamptz`, 서버·DB 시스템 시간대는 UTC를 사용한다. 사용자 표시와 날짜 판정만 `Asia/Seoul`로 변환한다.
-- RDS 자동 백업은 7일 보존하고 PITR과 삭제 방지를 활성화한다. RDS 삭제 절차에서는 이름이 지정된 최종 Snapshot 생성과 완료를 확인한다.
-- Multi-AZ와 다중 리전은 MVP에서 사용하지 않는다.
+- 매일 04:00(KST)에 `pg_dump`로 백업하여 비공개 R2 버킷에 저장하고 수명 주기 규칙으로 7일 뒤 삭제한다. PITR은 제공하지 않는다.
+- DB 복제본과 자동 장애 조치는 MVP에서 사용하지 않는다.
 ## 이미지와 정적 콘텐츠
 - 공개 정적 콘텐츠와 비공개 미션 사진은 하나의 Private S3 Bucket에서 `public/`과 `private/` prefix로 분리한다.
 - S3는 Block Public Access와 SSE-S3를 사용하고 Bucket Policy로 비 HTTPS 요청을 거부하며 객체를 공개 S3 URL로 제공하지 않는다.
 - 미션 사진은 Presigned PUT URL로 직접 업로드하고 서버가 소유자, 크기와 MIME 타입을 검증한다.
 - 공개 콘텐츠는 콘텐츠 API, 비공개 사진은 소유권 확인이 필요한 사진 API가 각각 10분 유효한 S3 Presigned GET URL을 발급한다.
 - 공개 콘텐츠 테이블에는 만료되는 Presigned URL 대신 `public/` prefix의 S3 객체 키를 `image_key`로 저장한다.
+- 앱은 이미지 버킷의 `public/`·`private/` 객체로 권한을 제한한 IAM User의 Access Key로 S3에 접근한다.
 - Presigned GET URL은 만료 전까지 소지자가 사용할 수 있는 bearer URL이므로 로그에 기록하거나 외부로 공유하지 않는다.
 - 탈퇴 회원의 등록 사진은 별도 30일 유예 없이 다음 회원 파기 작업에서 삭제한다. 기본 작업 간격은 이전 실행 종료 후 1분이며 실패하면 다음 실행에서 재시도한다.
 - 업로드 URL 발급 시 예약을 저장하고 제출 완료 시 제거한다. 24시간이 지난 미제출 예약은 매시간 객체 삭제 후 제거하며, 실패하면 다음 실행에서 재시도한다.
 - 탈퇴 시 미제출 예약 객체도 즉시 삭제하고 회원 연결이 제거된 예약을 24시간까지 남겨 지연 업로드를 다시 삭제한다. S3 버전 관리는 비활성화하며, 실패한 multipart upload는 버킷 수명 주기 규칙으로 정리한다.
 - 개인정보 삭제 시 이전 객체 버전이 남지 않도록 이 Bucket은 버전 관리를 사용하지 않는다.
 ## 배포와 인프라 관리
-- 운영은 EIP가 연결된 단일 EC2에서 Nginx와 Spring 컨테이너를 Docker Compose로 실행한다.
-- EC2는 stateless하며 영구 데이터는 RDS·S3·CloudWatch에만 저장한다.
-- GitHub Actions가 테스트 후 커밋 SHA 태그의 단일 애플리케이션 이미지를 ECR에 push한다.
-- EC2는 SSM 명령으로 이미지를 pull하고 Docker Compose를 실행하며 애플리케이션 시작 과정에서 Flyway를 적용한다.
-- 최초 운영 기준 SHA 이후 배포는 `/actuator/health`가 실패하면 직전 운영 SHA 이미지로 자동 롤백한다.
-- 배포가 끝나면 GitHub Actions가 Cloudflare를 경유해 공개 health endpoint를 확인한다.
-- Cloudflare 준비 전에는 수동 `app-only` 배포로 내부 health만 확인하고, production Environment의 자동 `full` 배포는 명시적 Repository Variable로 활성화한다.
+- 운영은 homeserver(control plane, x86_64)와 pi(worker, ARM64)로 구성한 k3s에서 실행한다. 앱과 PostgreSQL은 homeserver에 배치한다.
+- 영구 데이터는 homeserver의 PostgreSQL 볼륨, S3와 R2 백업에 저장한다.
+- 커밋 해시 태그의 이미지를 homeserver에서 빌드하여 k3s에 등록하고 `k8s/`의 manifest를 수동으로 적용한다. 절차는 [k3s 운영](../k8s/README.md)을 따른다.
+- 앱은 Recreate 방식으로 교체하고 시작 과정에서 Flyway를 적용한다. 자동 롤백은 제공하지 않는다.
+- 비밀값의 원본은 Parameter Store에 두고 `scripts/k3s/sync-runtime-secrets.sh`로 k3s Secret에 동기화한다.
+- AWS 배포 워크플로는 비활성화했다. EC2와 RDS는 전환 안정화 기간에만 복구용으로 유지하며 앱 컨테이너는 중지한다.
 - AWS 인프라는 전용 IAM User로 접근한 운영 담당자가 [AWS Console 구성 Runbook](./aws-console-provisioning.md)에 따라 Console에서 생성·변경하고 리소스 목록과 변경 이력을 문서에 남긴다. IAM User는 MFA와 Console 비밀번호만 사용하고 Access Key를 만들지 않는다.
-- ECR push와 SSM 배포는 GitHub Actions만 수행하고 하나의 GitHub Automation OIDC IAM Role을 사용한다.
-- GitHub Automation Role과 EC2 Instance Role은 신뢰 주체가 다르므로 분리하며 장기 AWS Access Key를 사용하지 않는다.
-- AWS에는 운영 환경만 상시 유지한다. 로컬 개발은 개발용 Supabase와 Git에서 제외한 `.env`를, CI는 임시 PostgreSQL/PostGIS를 사용한다.
+- 로컬 개발은 개발용 Supabase와 Git에서 제외한 `.env`를, CI는 임시 PostgreSQL/PostGIS를 사용한다.
 ## CI 품질 게이트
 - Spring 단위·통합 테스트
 - 임시 PostgreSQL/PostGIS에 Flyway 전체 마이그레이션 적용
@@ -115,19 +111,21 @@ iOS Flutter
 - Flutter `analyze`, `test`
 - Docker 이미지 빌드
 - 의존성과 컨테이너 이미지 취약점 스캔
-- 모든 검사를 통과한 `main`만 운영 배포
+- 모든 검사를 통과한 `main`의 커밋만 운영 배포
 ## 관측성과 복구
 - SLF4J 구조화 로그를 사용하고 개발은 일반 로그, 운영은 JSON 로그로 출력한다.
-- Spring ECS JSON 로그와 Nginx JSON access·error 로그를 호스트의 `/var/log/buyeoon`에 기록하고 CloudWatch Logs에 전송해 30일 보관한다.
+- Spring ECS JSON 로그를 표준 출력으로 기록하고 `kubectl logs`로 확인한다. 장기 보관은 구성하지 않았다.
 - 액세스 토큰, OAuth 코드, Presigned URL과 개인정보는 로그에 기록하지 않는다.
-- Docker `HEALTHCHECK`는 Actuator liveness를 확인한다.
+- readinessProbe는 `/actuator/health`를 확인하고 실패한 Pod를 트래픽에서 제외한다.
 - 공개 헬스 응답은 내부 구성과 DB 상세정보를 노출하지 않는다.
 ## 미정·보류
 - 관광공사 데이터 자동 재시딩 주기(현재는 관리자가 수동 호출)
 - 예시 시드를 대체할 정식 운영 미션 콘텐츠 관리·갱신 절차
 - iOS 서명·TestFlight·App Store 배포 자동화
-- EC2·RDS 인스턴스 크기
-- Multi-AZ·다중 리전
+- k3s 자동 배포와 자동 롤백
+- 외부 가용성 감시와 백업 실패 알림
+- 로그 장기 보관
+- EC2·RDS 삭제 시점
 - Redis와 별도 비동기 워커
 ## 관련 ADR
 - [Architecture Decision Records](./adr/README.md)

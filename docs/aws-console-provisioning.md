@@ -1,5 +1,7 @@
 # AWS Console 구성 Runbook
 
+> 2026-12-24부터 운영 앱과 DB는 [홈 k3s](./adr/adr-017-home-k3s-operation.md)에서 실행한다. EC2·RDS·ECR 절차는 전환 안정화 기간의 복구와 삭제에만 사용한다. S3와 Parameter Store는 계속 운영에 사용한다.
+
 ## 목적과 운영 원칙
 
 부여ON MVP 운영 인프라를 서울 리전 `ap-northeast-2`의 단일 AWS 계정에 Console로 생성·변경하고 검증하는 순서를 정의한다.

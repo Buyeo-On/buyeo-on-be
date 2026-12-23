@@ -1,0 +1,128 @@
+# 부여온 백엔드 앱.
+# 비밀값은 Git에 저장하지 않고 scripts/k3s/sync-runtime-secrets.sh로
+# buyeoon-app(환경 변수)과 buyeoon-fcm(Firebase 서비스 계정 파일) Secret에 저장한다.
+# S3 접속 키는 buyeoon-s3 Secret으로 직접 생성한다.
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+# 예약 작업이 DB 기록을 근거로 S3 객체를 삭제한다. AWS 앱이 실행 중일 때 DB_URL을 운영 DB 사본으로
+# 변경하면 AWS에서 사용 중인 사진이 삭제될 수 있으므로, 먼저 IMAGE_BUCKET을 제거해야 한다.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: buyeoon
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # 기본 버전은 RollingUpdate인데, 마이그레이션의 하위호환성이 보장되지 않으므로 바꿈
+  selector:
+    matchLabels:
+      app: app
+  template:
+    metadata:
+      labels:
+        app: app
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64 # 이미지를 homeserver에서 빌드하여 homeserver에만 등록했다
+      containers:
+        - name: app
+          image: buyeoon/app:a32355b # 태그는 빌드한 커밋의 짧은 해시
+          imagePullPolicy: Never # 레지스트리를 사용하지 않고 노드에 등록된 이미지만 사용한다
+          envFrom:
+            - secretRef:
+                name: buyeoon-app
+            - secretRef:
+                name: buyeoon-s3
+          env:
+            - name: DB_URL
+              value: jdbc:postgresql://postgres:5432/buyeoon
+            - name: DB_USERNAME
+              value: buyeoon_app
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: app-password
+            - name: IMAGE_BUCKET
+              value: buyeoon-images
+            - name: AWS_REGION
+              value: ap-northeast-2
+            - name: FCM_ENABLED
+              value: "true"
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /opt/buyeoon/fcm/service-account.json
+            - name: LOGGING_STRUCTURED_FORMAT_CONSOLE
+              value: ecs
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=50.0 -Duser.timezone=UTC"
+          ports:
+            - name: http
+              containerPort: 8080
+          # 보안 설정이 /actuator/health만 인증 없이 허용하므로 하위 경로(/readiness)는 사용할 수 없다.
+          # DB 상태도 포함하는 경로이므로 livenessProbe에는 사용하지 않는다.
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              memory: 1536Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001 # Dockerfile의 spring 사용자
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: fcm
+              mountPath: /opt/buyeoon/fcm
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: fcm
+          secret:
+            secretName: buyeoon-fcm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+  namespace: buyeoon
+spec:
+  selector:
+    app: app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app
+  namespace: buyeoon
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: buyeoon.cloud
+      http: &app
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: app
+                port:
+                  name: http
+    - host: test.buyeoon.cloud
+      http: *app
