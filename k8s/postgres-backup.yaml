@@ -1,0 +1,84 @@
+# 매일 04:00(KST)에 PostgreSQL을 덤프하여 R2 버킷에 저장한다.
+# 접속 정보는 Git에 저장하지 않고 backup-r2 Secret으로 직접 생성한다.
+#   RCLONE_CONFIG_R2_ENDPOINT, RCLONE_CONFIG_R2_ACCESS_KEY_ID, RCLONE_CONFIG_R2_SECRET_ACCESS_KEY
+# 개인정보처리방침의 백업 보관 기간에 따라 R2 버킷의 수명 주기 규칙으로 7일 뒤 삭제한다.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: buyeoon
+spec:
+  schedule: "0 4 * * *" # 앱의 03:00 배지 정산과 겹치지 않는 시각
+  timeZone: Asia/Seoul
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          nodeSelector:
+            kubernetes.io/arch: amd64 # postgis 이미지가 ARM64를 지원하지 않는다
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999 # postgis 이미지의 postgres 사용자
+            runAsGroup: 999
+            fsGroup: 999
+          initContainers:
+            # 덤프가 실패하면 업로드 컨테이너는 실행되지 않는다.
+            - name: dump
+              image: postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4
+              command: ["sh", "-euc"]
+              args:
+                - |
+                  file="/backup/buyeoon-$(date -u +%Y%m%dT%H%M%SZ).dump"
+                  pg_dump --format=custom --file="$file"
+                  pg_restore --list "$file" >/dev/null
+                  ls -l "$file"
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGDATABASE
+                  value: buyeoon
+                - name: PGUSER
+                  value: buyeoon_app
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-credentials
+                      key: app-password
+              securityContext: &restricted
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts: &backup
+                - name: backup
+                  mountPath: /backup
+          containers:
+            - name: upload
+              image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+              args: ["copy", "/backup", "r2:buyeoon-backup/daily/", "--verbose"]
+              envFrom:
+                - secretRef:
+                    name: backup-r2
+              env:
+                - name: RCLONE_CONFIG_R2_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_R2_PROVIDER
+                  value: Cloudflare
+                - name: RCLONE_CONFIG_R2_REGION
+                  value: auto
+                # 버킷 하나로 제한된 토큰은 버킷 조회와 생성 권한이 없다.
+                - name: RCLONE_CONFIG_R2_NO_CHECK_BUCKET
+                  value: "true"
+              securityContext: *restricted
+              volumeMounts: *backup
+          volumes:
+            - name: backup
+              emptyDir:
+                sizeLimit: 5Gi

@@ -1,0 +1,116 @@
+# 부여온 전용 PostgreSQL. 클러스터 내부에서만 접근한다: postgres.buyeoon.svc.cluster.local:5432
+# 비밀번호는 Git에 저장하지 않고 postgres-credentials Secret으로 직접 생성한다.
+#   admin-password: 관리자(postgres) 계정
+#   app-password:   앱(buyeoon_app) 계정
+# PVC를 삭제해도 데이터 디렉터리를 보존한다.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-path-retain
+provisioner: rancher.io/local-path
+volumeBindingMode: WaitForFirstConsumer # 파드가 어느 노드에 뜰지 정해지고 해당 노드에 바인딩
+reclaimPolicy: Retain
+---
+# 데이터 디렉터리가 비어 있는 최초 실행 때만 적용된다.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: buyeoon
+data:
+  20-buyeoon.sql: |
+    \getenv app_password APP_DB_PASSWORD
+    CREATE ROLE buyeoon_app LOGIN PASSWORD :'app_password';
+    CREATE DATABASE buyeoon OWNER buyeoon_app;
+    \connect buyeoon
+    CREATE EXTENSION postgis;
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: buyeoon
+spec:
+  clusterIP: None # 헤드리스: StatefulSet Pod에 고정 DNS 이름을 부여
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: buyeoon
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      automountServiceAccountToken: false # pod가 api server에 요청을 날리기 위한 인증 정보 마운트하지 않음
+      terminationGracePeriodSeconds: 60 # Pod가 종료될 때 프로세스에 종료할 시간을 얼마나 줄 것인지 설정하는 값
+      nodeSelector:
+        kubernetes.io/arch: amd64 # 유일한 x86_64 노드인 homeserver에 배치 (이미지가 ARM64 미지원)
+      containers:
+        - name: postgres
+          image: postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: admin-password
+            - name: APP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: app-password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          # 초기화용 임시 서버는 TCP를 열지 않으므로, TCP로 확인해야 초기화 완료 후에만 Ready가 된다.
+          readinessProbe:
+            exec: # -U: user name, -d: db name, -h: host
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "buyeoon_app", "-d", "buyeoon"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # homeserver(Ubuntu 26.04)의 AppArmor가 컨테이너 내부 신호를 거부하여 gosu가 멈춘다.
+            # 신호를 허용하는 전용 프로필을 설치하면 Localhost로 변경한다.
+            appArmorProfile:
+              type: Unconfined
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql # PostgreSQL 18부터 /var/lib/postgresql/data가 아님
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d/20-buyeoon.sql
+              subPath: 20-buyeoon.sql
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path-retain
+        resources:
+          requests:
+            storage: 20Gi
