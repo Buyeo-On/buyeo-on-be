@@ -24,11 +24,11 @@ spec:
     spec:
       automountServiceAccountToken: false
       nodeSelector:
-        kubernetes.io/arch: amd64 # 이미지를 homeserver에서 빌드하여 homeserver에만 등록했다
+        kubernetes.io/arch: amd64 # 이미지를 amd64로만 빌드한다
       containers:
         - name: app
-          image: buyeoon/app:a32355b # 태그는 빌드한 커밋의 짧은 해시
-          imagePullPolicy: Never # 레지스트리를 사용하지 않고 노드에 등록된 이미지만 사용한다
+          image: "" # scripts/k3s/deploy.sh가 지정한다. 비워 두면 이 파일을 직접 적용할 때 거부된다
+          imagePullPolicy: IfNotPresent
           envFrom:
             - secretRef:
                 name: buyeoon-app
