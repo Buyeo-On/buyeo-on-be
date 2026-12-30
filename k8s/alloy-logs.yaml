@@ -83,8 +83,9 @@ data:
       targets = discovery.kubernetes.app.targets
 
       rule {
-        source_labels = ["__meta_kubernetes_pod_container_name"]
-        regex         = "app"
+        // Pod discovery emits one target per declared container port.
+        source_labels = ["__meta_kubernetes_pod_container_name", "__meta_kubernetes_pod_container_port_name"]
+        regex         = "app;http"
         action        = "keep"
       }
 
@@ -164,6 +165,34 @@ data:
       }
     }
 
+    discovery.relabel "app_metrics" {
+      targets = discovery.kubernetes.app.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_port_name"]
+        regex         = "metrics"
+        action        = "keep"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+    }
+
+    prometheus.scrape "app" {
+      targets         = discovery.relabel.app_metrics.output
+      job_name        = "buyeoon-app"
+      metrics_path    = "/actuator/prometheus"
+      scrape_interval = "30s"
+      forward_to      = [prometheus.remote_write.homeserver.receiver]
+    }
+
     prometheus.remote_write "homeserver" {
       endpoint {
         url = "http://10.10.10.1:9090/api/v1/write"
@@ -233,3 +262,26 @@ spec:
             name: alloy-logs
         - name: data
           emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-metrics-ingress
+  namespace: buyeoon
+spec:
+  podSelector:
+    matchLabels:
+      app: app
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app: alloy-logs
+      ports:
+        - port: 9091

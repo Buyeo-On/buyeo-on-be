@@ -54,11 +54,17 @@ spec:
               value: /opt/buyeoon/fcm/service-account.json
             - name: LOGGING_STRUCTURED_FORMAT_CONSOLE
               value: ecs
+            - name: MANAGEMENT_SERVER_PORT
+              value: "9091"
+            - name: MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE
+              value: "health,prometheus"
             - name: JAVA_TOOL_OPTIONS
               value: "-XX:MaxRAMPercentage=50.0 -Duser.timezone=UTC"
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: 9091
           # 보안 설정이 /actuator/health만 인증 없이 허용하므로 하위 경로(/readiness)는 사용할 수 없다.
           # DB 상태도 포함하는 경로이므로 livenessProbe에는 사용하지 않는다.
           readinessProbe:

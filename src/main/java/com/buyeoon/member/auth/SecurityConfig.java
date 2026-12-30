@@ -9,8 +9,10 @@ import java.util.UUID;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -78,11 +80,17 @@ public class SecurityConfig {
 
 	@Bean
 	SecurityFilterChain securityFilterChain(HttpSecurity http, AuthenticationEntryPoint entryPoint,
-			AdminApiKeyFilter adminApiKeyFilter) throws Exception {
+			AdminApiKeyFilter adminApiKeyFilter, Environment environment) throws Exception {
 		return http.csrf(AbstractHttpConfigurer::disable)
 				.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
 				.authorizeHttpRequests(requests -> requests.requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 						.requestMatchers("/auth/social-login", "/auth/refresh", "/terms", "/actuator/health")
+						.permitAll()
+						.requestMatchers(request -> HttpMethod.GET.matches(request.getMethod())
+								&& "/actuator/prometheus".equals(request.getRequestURI())
+								&& ManagementPortType.get(environment) == ManagementPortType.DIFFERENT
+								&& request.getLocalPort() == environment.getProperty("local.management.port",
+										Integer.class, -1))
 						.permitAll().requestMatchers("/admin/**").permitAll().anyRequest().authenticated())
 				.exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(entryPoint))
 				.addFilterBefore(adminApiKeyFilter, UsernamePasswordAuthenticationFilter.class)

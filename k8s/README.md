@@ -10,7 +10,7 @@
 | `postgres-restore-check.yaml` | 최신 백업의 복원 검증 Job |
 | `app.yaml` | 백엔드 앱, Service, Ingress |
 | `deployer-rbac.yaml` | CI 배포용 ServiceAccount와 권한 |
-| `alloy-logs.yaml` | 기존 Loki·Prometheus로 앱 로그와 kubelet 메트릭을 보내는 Alloy 및 권한 |
+| `alloy-logs.yaml` | 기존 Loki·Prometheus로 로그·메트릭을 보내는 Alloy, 권한과 management port 접근 정책 |
 
 cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구성이므로 별도의 `cloudflared` 네임스페이스에서 관리하고 이 저장소에 포함하지 않는다.
 
@@ -137,6 +137,14 @@ container_memory_working_set_bytes{job="k3s-cadvisor", namespace="buyeoon", cont
 ```
 
 메트릭만 롤백하려면 로그만 수집하던 이전 manifest를 적용하고 Alloy를 재시작한 뒤, `alloy-kubelet-metrics` ClusterRoleBinding과 ClusterRole을 제거한다. 기존 systemd node_exporter와 Prometheus의 `node` job은 변경하지 않는다.
+
+## Spring 메트릭
+
+처음 활성화할 때는 **앱 배포 전에** `alloy-logs.yaml`을 수동 적용하고 Alloy를 재시작한다. 이 파일의 NetworkPolicy는 기존 앱 HTTP `8080` 접근을 유지하고, Pod에서 management port `9091`로 오는 트래픽은 `observability`의 Alloy Pod에서만 허용한다. 앱 CI가 새 이미지를 배포하면 Alloy가 `metrics` port를 발견해 `/actuator/prometheus`를 scrape한다. 공개 Service와 Ingress는 수정하지 않는다.
+
+배포 후 Grafana Explore에서 `up{job="buyeoon-app"}`가 `1`이고 `jvm_memory_used_bytes{job="buyeoon-app"}`와 `http_server_requests_seconds_count{job="buyeoon-app"}`가 조회되는지 확인한다. 요청 지연은 `http_server_requests_seconds_bucket`으로 계산한다. 공개 `/actuator/health`는 계속 `200`을 반환하고, 공개 `/actuator/prometheus` 요청에는 메트릭이 나오지 않아야 한다.
+
+메트릭을 되돌릴 때는 이전 앱 이미지와 `app.yaml`로 먼저 복구한다. 그 후 이전 Alloy 설정을 적용하고 필요하면 `app-metrics-ingress` NetworkPolicy를 제거한다.
 
 ## 백업 복원 검증
 
