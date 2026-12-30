@@ -10,6 +10,7 @@
 | `postgres-restore-check.yaml` | 최신 백업의 복원 검증 Job |
 | `app.yaml` | 백엔드 앱, Service, Ingress |
 | `deployer-rbac.yaml` | CI 배포용 ServiceAccount와 권한 |
+| `alloy-logs.yaml` | `buyeoon` 앱 stdout을 기존 Loki로 보내는 Alloy, ServiceAccount와 권한 |
 
 cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구성이므로 별도의 `cloudflared` 네임스페이스에서 관리하고 이 저장소에 포함하지 않는다.
 
@@ -111,6 +112,18 @@ ssh -t homeserver 'sudo k3s kubectl -n buyeoon rollout undo deployment/app'
 
 - Access 서비스 토큰: 만료 전에 새로 발급하여 Access 정책과 GitHub Secret을 함께 변경한다.
 - ServiceAccount 토큰: `app-deployer-token` Secret을 삭제하면 즉시 폐기된다. `deployer-rbac.yaml`을 다시 적용한 뒤 5번의 명령으로 등록한다.
+
+## 앱 로그 수집
+
+`alloy-logs.yaml`은 앱 배포와 별도로 수동 적용한다. Alloy는 `observability` namespace에서 실행하고 Kubernetes API로 `buyeoon`의 `app` Pod에 있는 `app` 컨테이너만 읽는다. 로그는 내부망의 기존 Loki로 보낸다.
+
+```bash
+ssh homeserver 'export KUBECONFIG="$HOME/.kube/homeserver.yaml"; kubectl apply -f - && kubectl -n observability rollout status deployment/alloy-logs --timeout=180s' < k8s/alloy-logs.yaml
+```
+
+Grafana Explore의 Loki datasource에서 `{namespace="buyeoon", app="app", container="app"}`을 조회한다. 최근 새 로그가 없다면 시간 범위를 늘린다. 최초 수집 시 오래된 로그는 Loki의 chunk가 저장된 뒤에 조회될 수 있다.
+
+ConfigMap만 바꾼 경우 `kubectl -n observability rollout restart deployment/alloy-logs`로 적용한다. 수집을 중단하려면 `kubectl -n observability scale deployment/alloy-logs --replicas=0`을 실행한다. 앱에는 영향이 없고, 이미 저장된 로그는 Loki 보관 정책에 따른다.
 
 ## 백업 복원 검증
 

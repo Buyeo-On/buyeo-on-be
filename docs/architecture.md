@@ -115,7 +115,7 @@ iOS Flutter
 - 모든 검사를 통과한 `main`의 커밋만 운영 배포
 ## 관측성과 복구
 - SLF4J 구조화 로그를 사용하고 개발은 일반 로그, 운영은 JSON 로그로 출력한다.
-- Spring ECS JSON 로그를 표준 출력으로 기록하고 `kubectl logs`로 확인한다. 장기 보관은 구성하지 않았다.
+- Spring ECS JSON 로그를 표준 출력으로 기록한다. k3s의 Grafana Alloy가 `buyeoon` 앱 컨테이너 로그를 Kubernetes API로 읽어 homeserver의 기존 Loki로 보내며, Grafana에서 조회한다. Loki의 보관 기간은 30일이며, 수집기 운영은 [k3s 운영](../k8s/README.md)을 따른다.
 - 액세스 토큰, OAuth 코드, Presigned URL과 개인정보는 로그에 기록하지 않는다.
 - readinessProbe는 `/actuator/health`를 확인하고 실패한 Pod를 트래픽에서 제외한다.
 - 공개 헬스 응답은 내부 구성과 DB 상세정보를 노출하지 않는다.
@@ -124,7 +124,7 @@ iOS Flutter
 - 예시 시드를 대체할 정식 운영 미션 콘텐츠 관리·갱신 절차
 - iOS 서명·TestFlight·App Store 배포 자동화
 - 외부 가용성 감시와 백업 실패 알림
-- 로그 장기 보관
+- 로그 30일 이후 장기 보관
 - EC2·RDS 삭제 시점
 - Redis와 별도 비동기 워커
 ## 관련 ADR

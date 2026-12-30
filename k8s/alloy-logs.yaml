@@ -1,0 +1,172 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alloy-logs
+  namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alloy-logs
+  namespace: buyeoon
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alloy-logs
+  namespace: buyeoon
+subjects:
+  - kind: ServiceAccount
+    name: alloy-logs
+    namespace: observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alloy-logs
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-logs
+  namespace: observability
+data:
+  config.alloy: |
+    discovery.kubernetes "app" {
+      role = "pod"
+
+      namespaces {
+        names = ["buyeoon"]
+      }
+
+      selectors {
+        role  = "pod"
+        label = "app=app"
+      }
+    }
+
+    discovery.relabel "app" {
+      targets = discovery.kubernetes.app.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        regex         = "app"
+        action        = "keep"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_label_app"]
+        target_label  = "app"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
+    loki.source.kubernetes "app" {
+      targets    = discovery.relabel.app.output
+      forward_to = [loki.process.app.receiver]
+    }
+
+    loki.process "app" {
+      // Drop known identifiers and credential patterns, including inside JSON stack traces.
+      // This is a backstop; the app must still avoid logging sensitive data.
+      stage.drop {
+        expression          = "(?i)(\\b(memberId|photoId|serviceKey|access_token|refresh_token|client_secret|x-amz-signature)\\b|[?&]code=|\\bbearer\\s+[a-z0-9._~-]+|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,})"
+        drop_counter_reason = "sensitive_content"
+      }
+
+      stage.label_keep {
+        values = ["namespace", "app", "container"]
+      }
+
+      forward_to = [loki.write.homeserver.receiver]
+    }
+
+    loki.write "homeserver" {
+      endpoint {
+        url = "http://10.10.10.1:3100/loki/api/v1/push"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy-logs
+  namespace: observability
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: alloy-logs
+  template:
+    metadata:
+      labels:
+        app: alloy-logs
+    spec:
+      serviceAccountName: alloy-logs
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.21.3
+          args:
+            - run
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/var/lib/alloy
+            - /etc/alloy/config.alloy
+          ports:
+            - name: http
+              containerPort: 12345
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/alloy
+      volumes:
+        - name: config
+          configMap:
+            name: alloy-logs
+        - name: data
+          emptyDir: {}
