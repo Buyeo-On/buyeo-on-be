@@ -36,6 +36,29 @@ roleRef:
   kind: Role
   name: alloy-logs
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: alloy-kubelet-metrics
+rules:
+  - apiGroups: [""]
+    resources: ["nodes/metrics"]
+    resourceNames: ["homeserver", "raspberrypi"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: alloy-kubelet-metrics
+subjects:
+  - kind: ServiceAccount
+    name: alloy-logs
+    namespace: observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: alloy-kubelet-metrics
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -104,6 +127,46 @@ data:
     loki.write "homeserver" {
       endpoint {
         url = "http://10.10.10.1:3100/loki/api/v1/push"
+      }
+    }
+
+    prometheus.scrape "cadvisor" {
+      targets = [
+        {"__address__" = "10.10.10.1:10250", "instance" = "homeserver"},
+        {"__address__" = "10.10.10.2:10250", "instance" = "raspberrypi"},
+      ]
+      job_name          = "k3s-cadvisor"
+      scheme            = "https"
+      metrics_path      = "/metrics/cadvisor"
+      scrape_interval   = "30s"
+      bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+      forward_to        = [prometheus.relabel.cadvisor.receiver]
+
+      tls_config {
+        ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+      }
+    }
+
+    prometheus.relabel "cadvisor" {
+      forward_to = [prometheus.remote_write.homeserver.receiver]
+
+      // Keep scrape health and CPU/memory only for named Pod containers.
+      rule {
+        source_labels = ["__name__", "namespace", "pod", "container"]
+        regex         = "up;;;|container_(cpu_usage_seconds_total|memory_working_set_bytes);[^;]+;[^;]+;[^;]+"
+        action        = "keep"
+      }
+
+      rule {
+        source_labels = ["container"]
+        regex         = "POD"
+        action        = "drop"
+      }
+    }
+
+    prometheus.remote_write "homeserver" {
+      endpoint {
+        url = "http://10.10.10.1:9090/api/v1/write"
       }
     }
 ---

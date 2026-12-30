@@ -10,7 +10,7 @@
 | `postgres-restore-check.yaml` | 최신 백업의 복원 검증 Job |
 | `app.yaml` | 백엔드 앱, Service, Ingress |
 | `deployer-rbac.yaml` | CI 배포용 ServiceAccount와 권한 |
-| `alloy-logs.yaml` | `buyeoon` 앱 stdout을 기존 Loki로 보내는 Alloy, ServiceAccount와 권한 |
+| `alloy-logs.yaml` | 기존 Loki·Prometheus로 앱 로그와 kubelet 메트릭을 보내는 Alloy 및 권한 |
 
 cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구성이므로 별도의 `cloudflared` 네임스페이스에서 관리하고 이 저장소에 포함하지 않는다.
 
@@ -124,6 +124,19 @@ ssh homeserver 'export KUBECONFIG="$HOME/.kube/homeserver.yaml"; kubectl apply -
 Grafana Explore의 Loki datasource에서 `{namespace="buyeoon", app="app", container="app"}`을 조회한다. 최근 새 로그가 없다면 시간 범위를 늘린다. 최초 수집 시 오래된 로그는 Loki의 chunk가 저장된 뒤에 조회될 수 있다.
 
 ConfigMap만 바꾼 경우 `kubectl -n observability rollout restart deployment/alloy-logs`로 적용한다. 수집을 중단하려면 `kubectl -n observability scale deployment/alloy-logs --replicas=0`을 실행한다. 앱에는 영향이 없고, 이미 저장된 로그는 Loki 보관 정책에 따른다.
+
+## 컨테이너 메트릭
+
+같은 Alloy가 두 노드의 kubelet `/metrics/cadvisor`를 30초마다 HTTPS로 scrape한다. ServiceAccount의 token·CA로 인증하며, 권한은 manifest에 지정된 두 노드의 `nodes/metrics` 조회로 제한한다. 노드 이름이나 내부 IP가 바뀌면 manifest의 권한과 scrape target을 함께 갱신한다.
+
+Grafana Explore의 Prometheus datasource에서 아래 쿼리를 실행한다. `up{job="k3s-cadvisor"}`는 두 노드 모두 `1`이어야 한다.
+
+```promql
+sum by (pod) (rate(container_cpu_usage_seconds_total{job="k3s-cadvisor", namespace="buyeoon", container="app"}[5m]))
+container_memory_working_set_bytes{job="k3s-cadvisor", namespace="buyeoon", container="app"}
+```
+
+메트릭만 롤백하려면 로그만 수집하던 이전 manifest를 적용하고 Alloy를 재시작한 뒤, `alloy-kubelet-metrics` ClusterRoleBinding과 ClusterRole을 제거한다. 기존 systemd node_exporter와 Prometheus의 `node` job은 변경하지 않는다.
 
 ## 백업 복원 검증
 
