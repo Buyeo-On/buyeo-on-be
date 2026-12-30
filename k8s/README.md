@@ -10,6 +10,7 @@
 | `postgres-restore-check.yaml` | 최신 백업의 복원 검증 Job |
 | `app.yaml` | 백엔드 앱, Service, Ingress |
 | `deployer-rbac.yaml` | CI 배포용 ServiceAccount와 권한 |
+| `alloy-logs.yaml` | 기존 Loki·Prometheus로 로그·메트릭을 보내는 Alloy, 권한과 management port 접근 정책 |
 
 cloudflared는 다른 서비스도 사용할 수 있는 클러스터 공용 구성이므로 별도의 `cloudflared` 네임스페이스에서 관리하고 이 저장소에 포함하지 않는다.
 
@@ -111,6 +112,39 @@ ssh -t homeserver 'sudo k3s kubectl -n buyeoon rollout undo deployment/app'
 
 - Access 서비스 토큰: 만료 전에 새로 발급하여 Access 정책과 GitHub Secret을 함께 변경한다.
 - ServiceAccount 토큰: `app-deployer-token` Secret을 삭제하면 즉시 폐기된다. `deployer-rbac.yaml`을 다시 적용한 뒤 5번의 명령으로 등록한다.
+
+## 앱 로그 수집
+
+`alloy-logs.yaml`은 앱 배포와 별도로 수동 적용한다. Alloy는 `observability` namespace에서 실행하고 Kubernetes API로 `buyeoon`의 `app` Pod에 있는 `app` 컨테이너만 읽는다. 로그는 내부망의 기존 Loki로 보낸다.
+
+```bash
+ssh homeserver 'export KUBECONFIG="$HOME/.kube/homeserver.yaml"; kubectl apply -f - && kubectl -n observability rollout status deployment/alloy-logs --timeout=180s' < k8s/alloy-logs.yaml
+```
+
+Grafana Explore의 Loki datasource에서 `{namespace="buyeoon", app="app", container="app"}`을 조회한다. 최근 새 로그가 없다면 시간 범위를 늘린다. 최초 수집 시 오래된 로그는 Loki의 chunk가 저장된 뒤에 조회될 수 있다.
+
+ConfigMap만 바꾼 경우 `kubectl -n observability rollout restart deployment/alloy-logs`로 적용한다. 수집을 중단하려면 `kubectl -n observability scale deployment/alloy-logs --replicas=0`을 실행한다. 앱에는 영향이 없고, 이미 저장된 로그는 Loki 보관 정책에 따른다.
+
+## 컨테이너 메트릭
+
+같은 Alloy가 두 노드의 kubelet `/metrics/cadvisor`를 30초마다 HTTPS로 scrape한다. ServiceAccount의 token·CA로 인증하며, 권한은 manifest에 지정된 두 노드의 `nodes/metrics` 조회로 제한한다. 노드 이름이나 내부 IP가 바뀌면 manifest의 권한과 scrape target을 함께 갱신한다.
+
+Grafana Explore의 Prometheus datasource에서 아래 쿼리를 실행한다. `up{job="k3s-cadvisor"}`는 두 노드 모두 `1`이어야 한다.
+
+```promql
+sum by (pod) (rate(container_cpu_usage_seconds_total{job="k3s-cadvisor", namespace="buyeoon", container="app"}[5m]))
+container_memory_working_set_bytes{job="k3s-cadvisor", namespace="buyeoon", container="app"}
+```
+
+메트릭만 롤백하려면 로그만 수집하던 이전 manifest를 적용하고 Alloy를 재시작한 뒤, `alloy-kubelet-metrics` ClusterRoleBinding과 ClusterRole을 제거한다. 기존 systemd node_exporter와 Prometheus의 `node` job은 변경하지 않는다.
+
+## Spring 메트릭
+
+처음 활성화할 때는 **앱 배포 전에** `alloy-logs.yaml`을 수동 적용하고 Alloy를 재시작한다. 이 파일의 NetworkPolicy는 기존 앱 HTTP `8080` 접근을 유지하고, Pod에서 management port `9091`로 오는 트래픽은 `observability`의 Alloy Pod에서만 허용한다. 앱 CI가 새 이미지를 배포하면 Alloy가 `metrics` port를 발견해 `/actuator/prometheus`를 scrape한다. 공개 Service와 Ingress는 수정하지 않는다.
+
+배포 후 Grafana Explore에서 `up{job="buyeoon-app"}`가 `1`이고 `jvm_memory_used_bytes{job="buyeoon-app"}`와 `http_server_requests_seconds_count{job="buyeoon-app"}`가 조회되는지 확인한다. 요청 지연은 `http_server_requests_seconds_bucket`으로 계산한다. 공개 `/actuator/health`는 계속 `200`을 반환하고, 공개 `/actuator/prometheus` 요청에는 메트릭이 나오지 않아야 한다.
+
+메트릭을 되돌릴 때는 이전 앱 이미지와 `app.yaml`로 먼저 복구한다. 그 후 이전 Alloy 설정을 적용하고 필요하면 `app-metrics-ingress` NetworkPolicy를 제거한다.
 
 ## 백업 복원 검증
 
